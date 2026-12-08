@@ -1,0 +1,11 @@
+compiler=rustc 1.100.1 (20ddd0171 2026-11-25)
+os=linux
+arch=x86_64
+model name	: INTEL(R) XEON(R) PLATINUM 8573C
+repetitions=100
+warmups=5
+seed_base=20261208
+mode_order=rotating_by_trial
+network=excluded
+key_generation=excluded
+parallelism=serial

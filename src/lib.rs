@@ -166,6 +166,16 @@ pub fn judge_r2_conflict(reg:&Registry,ctx:&Context,view:&[R1],a:&R2,b:&R2)->Opt
     let cr=&view[a.i].commitments[1-d.b];let u=&ctx.u[1-d.b];
     if verify_auth(ctx,a,cr,u) && verify_auth(ctx,b,cr,u){Some(a.i)}else{None}
 }
+pub fn judge_r2_conflict_views(reg:&Registry,ctx:&Context,view_a:&[R1],view_b:&[R1],a:&R2,b:&R2)->Option<usize>{
+    let da=derive(Mode::SA,reg,ctx,view_a)?;
+    let db=derive(Mode::SA,reg,ctx,view_b)?;
+    if a.i>=view_a.len() || a.i>=view_b.len() || a.i!=b.i || da.b!=db.b {return None;}
+    if semantic(&view_a[a.i])!=semantic(&view_b[a.i]) {return None;}
+    if (a.v,a.b,a.c)!=(da.v,da.b,da.c) || (b.v,b.b,b.c)!=(db.v,db.b,db.c) {return None;}
+    if (a.v,a.b,a.c,a.z,a.y)==(b.v,b.b,b.c,b.z,b.y) {return None;}
+    let cr=&view_a[a.i].commitments[1-da.b];let u=&ctx.u[1-da.b];
+    if verify_auth(ctx,a,cr,u) && verify_auth(ctx,b,cr,u){Some(a.i)}else{None}
+}
 pub fn rerandomize_invalid(reg:&Registry,ctx:&Context,view:&[R1],state:&State,m:&R2,rng:&mut StdRng)->R2{
     let d=derive(Mode::SA,reg,ctx,view).unwrap();
     let mut bad=m.clone();bad.z+=Scalar::ONE;bad.tag=None;
@@ -174,10 +184,146 @@ pub fn rerandomize_invalid(reg:&Registry,ctx:&Context,view:&[R1],state:&State,m:
 pub fn seeded(seed:u64)->StdRng{StdRng::seed_from_u64(seed)}
 pub fn session_id(n:usize,trial:u64)->[u8;32]{digest(b"session", &[&(n as u32).to_le_bytes(),&trial.to_le_bytes()])}
 
+/// Authentication baselines. SH uses the registered signing share for R2;
+/// EP adds a one-time Schnorr public key bound by the R1 DLEQ proof.
+#[derive(Clone,Copy,PartialEq,Eq)] pub enum Alternative { ShareKey, EphemeralKey }
+#[derive(Clone)] pub struct AltR1 { pub core:R1, pub ephemeral_public:Option<Point> }
+#[derive(Clone)] pub struct SchnorrAuth { pub announcement:Point, pub response:Scalar }
+#[derive(Clone)] pub struct AltR2 { pub core:R2, pub auth:SchnorrAuth }
+#[derive(Clone)] pub struct AltState {
+    pub first:AltR1, pub openings:[(Scalar,Scalar);2], pub ephemeral_secret:Option<Scalar>,
+    pub context:Vec<u8>, pub consumed:bool, pub cached:Option<AltR2>, pub view_key:Option<Vec<u8>>,
+}
+fn alt_semantic(m:&AltR1)->Vec<u8>{
+    let core=semantic(&m.core);
+    match m.ephemeral_public {Some(p)=>encode(&[&core,&bytes_point(&p)]),None=>core}
+}
+fn alt_r1_challenge(alt:Alternative,reg:&Registry,ctx:&Context,m:&AltR1)->Scalar{
+    if alt==Alternative::ShareKey{return r1_challenge(Mode::SA,reg,ctx,&m.core);}
+    let Some(pk)=m.ephemeral_public else{return Scalar::ZERO;};
+    let core=&m.core; let i=(core.i as u32).to_le_bytes();
+    scalar_hash(b"dleq-ep", &[&ctx.encoded,&i,&bytes_point(&G),&bytes_point(&ctx.d),
+        &bytes_point(&reg.public_shares[core.i][0]),&bytes_point(&core.z),
+        &bytes_pair(&core.commitments[0]),&bytes_pair(&core.commitments[1]),
+        &bytes_point(&pk),&bytes_point(&core.a),&bytes_point(&core.e_point)])
+}
+pub fn verify_alt_r1(alt:Alternative,reg:&Registry,ctx:&Context,m:&AltR1)->bool{
+    if m.core.i>=reg.shares.len() || (alt==Alternative::EphemeralKey)!=m.ephemeral_public.is_some(){return false;}
+    let e=alt_r1_challenge(alt,reg,ctx,m);let core=&m.core;
+    core.response*G==core.a+e*reg.public_shares[core.i][0] && core.response*ctx.d==core.e_point+e*core.z
+}
+pub fn sign1_alt(alt:Alternative,reg:&Registry,ctx:&Context,i:usize,rng:&mut StdRng)->AltState{
+    let openings=std::array::from_fn(|_|(random_scalar(rng),random_scalar(rng)));
+    let b=base_pair();let commitments=std::array::from_fn(|j|represent(&b,&ctx.u[j],openings[j].0,openings[j].1));
+    let ephemeral_secret=(alt==Alternative::EphemeralKey).then(||random_scalar(rng));
+    let ephemeral_public=ephemeral_secret.map(|x|x*G);
+    let rho=random_scalar(rng);
+    let mut first=AltR1{core:R1{i,z:reg.shares[i]*ctx.d,commitments,a:rho*G,e_point:rho*ctx.d,response:Scalar::ZERO},ephemeral_public};
+    let e=alt_r1_challenge(alt,reg,ctx,&first);first.core.response=rho+e*reg.shares[i];
+    AltState{first,openings,ephemeral_secret,context:ctx.encoded.clone(),consumed:false,cached:None,view_key:None}
+}
+pub fn derive_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1])->Option<Derived>{
+    if view.len()!=reg.lagrange.len() || !view.iter().enumerate().all(|(i,m)|m.core.i==i && verify_alt_r1(alt,reg,ctx,m)){return None;}
+    let z=point_sum(view.iter().enumerate().map(|(i,m)|reg.lagrange[i]*m.core.z));
+    let b=(digest(b"branch", &[&bytes_point(&z)])[0]&1) as usize;
+    let cs=pair_sum(view.iter().map(|m|m.core.commitments[b]));
+    let c=scalar_hash(b"challenge", &[&bytes_pair(&reg.public_key),&ctx.message,&bytes_pair(&cs)]);
+    let sem:Vec<_>=view.iter().map(alt_semantic).collect();let mut f=vec![ctx.encoded.as_slice()];for x in &sem{f.push(x.as_slice());}
+    let v=digest(b"view",&f);
+    Some(Derived{v,b,c})
+}
+fn schnorr_challenge(alt:Alternative,ctx:&Context,m:&R2,pk:&Point,r:&Point)->Scalar{
+    let tag=if alt==Alternative::ShareKey {b"schnorr-share".as_slice()}else{b"schnorr-ep".as_slice()};
+    scalar_hash(tag,&[&r2_message(ctx,m),&bytes_point(pk),&bytes_point(r)])
+}
+fn schnorr_sign(alt:Alternative,ctx:&Context,m:&R2,secret:Scalar,rng:&mut StdRng)->SchnorrAuth{
+    let nonce=random_scalar(rng);let announcement=nonce*G;let pk=secret*G;
+    let e=schnorr_challenge(alt,ctx,m,&pk,&announcement);
+    SchnorrAuth{announcement,response:nonce+e*secret}
+}
+pub fn verify_schnorr(alt:Alternative,ctx:&Context,m:&R2,auth:&SchnorrAuth,pk:&Point)->bool{
+    let e=schnorr_challenge(alt,ctx,m,pk,&auth.announcement);
+    auth.response*G==auth.announcement+e*pk
+}
+pub fn sign2_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1],state:&mut AltState,rng:&mut StdRng)->Option<AltR2>{
+    if state.context!=ctx.encoded{return None;}
+    let key=encode(&view.iter().map(alt_semantic).collect::<Vec<_>>().iter().map(Vec::as_slice).collect::<Vec<_>>());
+    if state.consumed{return if state.view_key.as_ref()==Some(&key){state.cached.clone()}else{None};}
+    state.consumed=true;state.view_key=Some(key);
+    let d=derive_alt(alt,reg,ctx,view)?;let i=state.first.core.i;
+    if alt_semantic(&view[i])!=alt_semantic(&state.first){return None;}
+    let opening=state.openings[d.b];
+    let core=R2{i,v:d.v,b:d.b,c:d.c,z:opening.0+d.c*reg.lagrange[i]*reg.shares[i],y:opening.1,tag:None};
+    let key=if alt==Alternative::ShareKey{reg.shares[i]}else{state.ephemeral_secret?};
+    let m=AltR2{auth:schnorr_sign(alt,ctx,&core,key,rng),core};state.cached=Some(m.clone());Some(m)
+}
+fn alt_public_key(alt:Alternative,reg:&Registry,view:&[AltR1],i:usize)->Option<Point>{
+    if alt==Alternative::ShareKey{Some(reg.public_shares.get(i)?[0])}else{view.get(i)?.ephemeral_public}
+}
+pub fn combine_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1],responses:&[AltR2])->Option<(usize,Scalar,Scalar,Scalar)>{
+    let d=derive_alt(alt,reg,ctx,view)?;if responses.len()!=view.len(){return None;}
+    let core_view:Vec<_>=view.iter().map(|x|x.core.clone()).collect();
+    for(i,m) in responses.iter().enumerate(){
+        if m.core.i!=i || !verify_local(reg,ctx,&core_view,&m.core,&d) ||
+           !verify_schnorr(alt,ctx,&m.core,&m.auth,&alt_public_key(alt,reg,view,i)?){return None;}
+    }
+    Some((d.b,d.c,responses.iter().map(|m|m.core.z).sum(),responses.iter().map(|m|m.core.y).sum()))
+}
+pub fn judge_invalid_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1],m:&AltR2)->Option<usize>{
+    let d=derive_alt(alt,reg,ctx,view)?;let i=m.core.i;
+    if i>=view.len() || m.core.v!=d.v || !verify_schnorr(alt,ctx,&m.core,&m.auth,&alt_public_key(alt,reg,view,i)?){return None;}
+    let core_view:Vec<_>=view.iter().map(|x|x.core.clone()).collect();
+    (!verify_local(reg,ctx,&core_view,&m.core,&d)).then_some(i)
+}
+pub fn make_invalid_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1],state:&AltState,m:&AltR2,rng:&mut StdRng)->AltR2{
+    let mut core=m.core.clone();core.z+=Scalar::ONE;
+    let i=core.i;let key=if alt==Alternative::ShareKey{reg.shares[i]}else{state.ephemeral_secret.expect("EP key")};
+    assert_eq!(derive_alt(alt,reg,ctx,view).unwrap().v,core.v);
+    let auth=schnorr_sign(alt,ctx,&core,key,rng);AltR2{core,auth}
+}
+
 #[cfg(test)] mod tests {
     use super::*;
     fn fixture(n:usize)->(Registry,Context,StdRng){let mut rng=seeded(20261208+n as u64);let r=Registry::new(n,&mut rng);let c=Context::new(&r,session_id(n,0));(r,c,rng)}
     #[test] fn honest_signatures_all_sizes(){for n in [2,4,8,16]{for mode in [Mode::TS,Mode::SA]{let(r,c,mut rng)=fixture(n);let mut st:Vec<_>=(0..n).map(|i|sign1(mode,&r,&c,i,&mut rng)).collect();let view:Vec<_>=st.iter().map(|s|s.first.clone()).collect();let res:Vec<_>=st.iter_mut().map(|s|sign2(mode,&r,&c,&view,s,&mut rng).unwrap()).collect();let sig=combine(mode,&r,&c,&view,&res).unwrap();assert!(verify_final(&r,&c,sig));}}}
     #[test] fn attribution_and_tamper(){let(r,c,mut rng)=fixture(4);let mut st:Vec<_>=(0..4).map(|i|sign1(Mode::SA,&r,&c,i,&mut rng)).collect();let view:Vec<_>=st.iter().map(|s|s.first.clone()).collect();let res:Vec<_>=st.iter_mut().map(|s|sign2(Mode::SA,&r,&c,&view,s,&mut rng).unwrap()).collect();let bad=rerandomize_invalid(&r,&c,&view,&st[0],&res[0],&mut rng);assert_eq!(judge_invalid(&r,&c,&view,&bad),Some(0));assert_eq!(judge_r2_conflict(&r,&c,&view,&res[0],&bad),Some(0));let alt=sign1(Mode::SA,&r,&c,0,&mut rng).first;assert_eq!(judge_r1_conflict(&r,&c,&view[0],&alt),Some(0));let mut unauth=bad.clone();unauth.z+=Scalar::ONE;assert_eq!(judge_invalid(&r,&c,&view,&unauth),None);}
     #[test] fn view_binding_and_one_use(){let(r,c,mut rng)=fixture(4);let mut st:Vec<_>=(0..4).map(|i|sign1(Mode::SA,&r,&c,i,&mut rng)).collect();let view:Vec<_>=st.iter().map(|s|s.first.clone()).collect();let res=sign2(Mode::SA,&r,&c,&view,&mut st[0],&mut rng).unwrap();assert!(sign2(Mode::SA,&r,&c,&view,&mut st[0],&mut rng).is_some());let other_context=Context::new(&r,session_id(4,1));assert!(sign2(Mode::SA,&r,&other_context,&view,&mut st[0],&mut rng).is_none());let mut other=view.clone();other[1]=sign1(Mode::SA,&r,&c,1,&mut rng).first;assert_eq!(judge_invalid(&r,&c,&other,&res),None);assert!(sign2(Mode::SA,&r,&c,&other,&mut st[0],&mut rng).is_none());let mut failed=sign1(Mode::SA,&r,&c,0,&mut rng);assert!(sign2(Mode::SA,&r,&c,&view,&mut failed,&mut rng).is_none());assert!(sign2(Mode::SA,&r,&c,&view,&mut failed,&mut rng).is_none());}
+    #[test] fn cross_view_equivocation_requires_same_credential(){
+        let(r,c,mut rng)=fixture(4);
+        let mut states:Vec<_>=(0..4).map(|i|sign1(Mode::SA,&r,&c,i,&mut rng)).collect();
+        let view:Vec<_>=states.iter().map(|s|s.first.clone()).collect();
+        let first=sign2(Mode::SA,&r,&c,&view,&mut states[0],&mut rng).unwrap();
+        let mut other=view.clone();other[1]=sign1(Mode::SA,&r,&c,1,&mut rng).first;
+        let d=derive(Mode::SA,&r,&c,&other).unwrap();assert_eq!(d.b,first.b);
+        let mut second=first.clone();second.v=d.v;second.c=d.c;second.z+=Scalar::ONE;
+        second.tag=Some(make_auth(&c,&second,&view[0].commitments[1-d.b],&c.u[1-d.b],states[0].openings[1-d.b],&mut rng));
+        assert_eq!(judge_r2_conflict_views(&r,&c,&view,&other,&first,&second),Some(0));
+        assert_eq!(judge_r2_conflict(&r,&c,&view,&first,&second),None);
+        other[0]=sign1(Mode::SA,&r,&c,0,&mut rng).first;
+        assert_eq!(judge_r2_conflict_views(&r,&c,&view,&other,&first,&second),None);
+    }
+    #[test] fn alternative_honest_and_fault_evidence(){
+        for n in [2,4,8,16]{for alt in [Alternative::ShareKey,Alternative::EphemeralKey]{
+            let(r,c,mut rng)=fixture(n);
+            let mut states:Vec<_>=(0..n).map(|i|sign1_alt(alt,&r,&c,i,&mut rng)).collect();
+            let view:Vec<_>=states.iter().map(|s|s.first.clone()).collect();
+            assert!(view.iter().all(|m|verify_alt_r1(alt,&r,&c,m)));
+            let responses:Vec<_>=states.iter_mut().map(|s|sign2_alt(alt,&r,&c,&view,s,&mut rng).unwrap()).collect();
+            let sig=combine_alt(alt,&r,&c,&view,&responses).unwrap();assert!(verify_final(&r,&c,sig));
+            let bad=make_invalid_alt(alt,&r,&c,&view,&states[0],&responses[0],&mut rng);
+            assert_eq!(judge_invalid_alt(alt,&r,&c,&view,&bad),Some(0));
+            let mut unauth=bad.clone();unauth.core.z+=Scalar::ONE;
+            assert_eq!(judge_invalid_alt(alt,&r,&c,&view,&unauth),None);
+            let mut bad_view=view.clone();bad_view[1]=sign1_alt(alt,&r,&c,1,&mut rng).first;
+            assert_eq!(judge_invalid_alt(alt,&r,&c,&bad_view,&bad),None);
+            assert!(sign2_alt(alt,&r,&c,&bad_view,&mut states[0],&mut rng).is_none());
+        }}
+    }
+    #[test] fn ephemeral_key_is_bound_in_r1(){
+        let(r,c,mut rng)=fixture(4);
+        let m=sign1_alt(Alternative::EphemeralKey,&r,&c,0,&mut rng).first;
+        let mut tampered=m.clone();tampered.ephemeral_public=Some(G);
+        assert!(!verify_alt_r1(Alternative::EphemeralKey,&r,&c,&tampered));
+        assert!(!verify_alt_r1(Alternative::ShareKey,&r,&c,&m));
+    }
 }
