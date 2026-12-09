@@ -18,7 +18,7 @@ fn main()->std::io::Result<()> {
                 let start=Instant::now();
                 let mut states:Vec<_>=(0..n).map(|i|sign1(mode,&reg,&ctx,i,&mut rng)).collect();
                 let r1=start.elapsed().as_secs_f64()*1000.;
-                let view:Vec<_>=states.iter().map(|s|s.first.clone()).collect();
+                let view:Vec<_>=states.iter().map(|s|s.first().clone()).collect();
                 let responses:Vec<_>=states.iter_mut().map(|s|sign2(mode,&reg,&ctx,&view,s,&mut rng).expect("sign2")).collect();
                 let r2=start.elapsed().as_secs_f64()*1000.-r1;
                 let sig=combine(mode,&reg,&ctx,&view,&responses).expect("combine");assert!(verify_final(&reg,&ctx,sig));

@@ -10,7 +10,7 @@ fn main()->std::io::Result<()> {
     let args:Vec<String>=std::env::args().collect();
     let reps:usize=args.get(1).and_then(|x|x.parse().ok()).unwrap_or(10);
     let path=args.get(2).map(String::as_str).unwrap_or("data/raw_auth_comparison.csv");
-    let compiler=Command::new("/workspace/.cargo/bin/rustc").arg("--version").output().ok()
+    let compiler=Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("--version").output().ok()
         .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(||"unknown".into());
     let cpu=read_to_string("/proc/cpuinfo").ok().and_then(|s|s.lines().find(|l|l.starts_with("model name")).map(str::to_owned)).unwrap_or_else(||"unknown".into());
     write(format!("{path}.environment.txt"),format!("compiler={compiler}\nos={}\narch={}\n{cpu}\nrepetitions={reps}\nwarmups=5\nseed_base=20261208\nmode_order=rotating_by_trial\nnetwork=excluded\nkey_generation=excluded\nparallelism=serial\n",std::env::consts::OS,std::env::consts::ARCH))?;
@@ -30,7 +30,7 @@ fn main()->std::io::Result<()> {
                         let m=if matches!(mode,BenchMode::TS){Mode::TS}else{Mode::SA};
                         let mut st:Vec<_>=(0..n).map(|i|sign1(m,&reg,&ctx,i,&mut rng)).collect();
                         let r1=start.elapsed().as_secs_f64()*1000.;
-                        let view:Vec<_>=st.iter().map(|x|x.first.clone()).collect();
+                        let view:Vec<_>=st.iter().map(|x|x.first().clone()).collect();
                         let res:Vec<_>=st.iter_mut().map(|x|sign2(m,&reg,&ctx,&view,x,&mut rng).expect("sign2")).collect();
                         let r2=start.elapsed().as_secs_f64()*1000.-r1;
                         let sig=combine(m,&reg,&ctx,&view,&res).expect("combine");assert!(verify_final(&reg,&ctx,sig));
@@ -45,7 +45,7 @@ fn main()->std::io::Result<()> {
                         let a=if matches!(mode,BenchMode::SH){Alternative::ShareKey}else{Alternative::EphemeralKey};
                         let mut st:Vec<_>=(0..n).map(|i|sign1_alt(a,&reg,&ctx,i,&mut rng)).collect();
                         let r1=start.elapsed().as_secs_f64()*1000.;
-                        let view:Vec<_>=st.iter().map(|x|x.first.clone()).collect();
+                        let view:Vec<_>=st.iter().map(|x|x.first().clone()).collect();
                         let res:Vec<_>=st.iter_mut().map(|x|sign2_alt(a,&reg,&ctx,&view,x,&mut rng).expect("sign2_alt")).collect();
                         let r2=start.elapsed().as_secs_f64()*1000.-r1;
                         let sig=combine_alt(a,&reg,&ctx,&view,&res).expect("combine_alt");assert!(verify_final(&reg,&ctx,sig));

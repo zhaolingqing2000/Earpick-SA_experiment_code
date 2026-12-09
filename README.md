@@ -10,15 +10,15 @@ not production cryptography and not a proof of the security theorems.
 
 ```sh
 cargo test --release
-cargo run --release -- 100 data/raw_rust_100.csv
-python analyze_rust.py data/raw_rust_100.csv
+cargo run --release --bin earpick_sa_experiment -- 100 /tmp/earpick-ts-sa.csv
+python3 analyze_rust.py /tmp/earpick-ts-sa.csv
 ```
 
 For the four-mode authentication comparison, run:
 
 ```sh
-cargo run --release --bin alternatives -- 100 data/raw_auth_comparison_100.csv
-python analyze_alternatives.py data/raw_auth_comparison_100.csv
+cargo run --release --bin alternatives -- 100 /tmp/earpick-four-mode.csv
+python3 analyze_alternatives.py /tmp/earpick-four-mode.csv
 ```
 
 The benchmark writes a raw CSV and a matching `.environment.txt` file. It runs
@@ -40,7 +40,8 @@ adds SH and EP as described below.
 
 ## Model limits
 
-Session state is held in memory and cannot provide crash or rollback protection.
+Session state is held in memory. The prototype does not persist reservations
+across Sign1 calls, erase openings, or provide crash or rollback protection.
 The hash functions use separate domain tags, but this code has not been audited
 for side channels, hostile serialized input, or protocol interoperability. The
 test suite checks representative equations and mutations; it does not establish
@@ -73,7 +74,11 @@ transport, persistent key erasure, network fan-out, or crash recovery. The
 prototype uses a fixed hash-derived second base across benchmark trials; keys,
 contexts, and signing randomness are fresh per trial.
 
-The committed four-mode CSV has 11,400 rows. Its SHA-256 checksum is
+The 11,400 recorded data rows were generated with commit
+`49a583c9afe555a76fbb9cda9fcc4987ce40a0dc` and retained unchanged. Its SHA-256 checksum is
 `602cbfe4284a307c95986ec5654b556f6d75a6908ce43d3ee8e436d576a1632a`.
-The analyzer checks the trial schedule and timing decomposition before
-producing the accompanying JSON summary.
+Run `python3 analyze_alternatives.py data/raw_auth_comparison_100.csv` to
+recompute the summary. The analyzer validates seeds, run order and timing
+decomposition and returns pointwise paired 95% Student t intervals for mean
+SA minus control differences, using the matching seed and trial as a block.
+The intervals describe this recorded serial run.

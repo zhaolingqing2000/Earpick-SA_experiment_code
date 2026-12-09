@@ -77,19 +77,22 @@ fn r1_challenge(mode:Mode,reg:&Registry,ctx:&Context,m:&R1)->Scalar {
     else {scalar_hash(b"dleq-sa", &[&ctx.encoded,&i,&bytes_point(&G),&bytes_point(&ctx.d),&xi,&z,&bytes_pair(&m.commitments[0]),&bytes_pair(&m.commitments[1]),&a,&ep])}
 }
 pub fn verify_r1(mode:Mode,reg:&Registry,ctx:&Context,m:&R1)->bool {
-    if m.i>=reg.shares.len(){return false;}
+    if m.i>=reg.lagrange.len(){return false;}
     let e=r1_challenge(mode,reg,ctx,m);
     m.response*G==m.a+e*reg.public_shares[m.i][0] && m.response*ctx.d==m.e_point+e*m.z
 }
-#[derive(Clone)]
-pub struct State { pub context:Vec<u8>, pub first:R1, pub openings:[(Scalar,Scalar);2], pub consumed:bool, pub cached:Option<R2>, pub view_key:Option<Vec<u8>> }
+pub struct State { mode:Mode, context:Vec<u8>, first:R1, openings:[(Scalar,Scalar);2], consumed:bool, cached:Option<R2>, view_key:Option<Vec<u8>> }
+impl State {
+    pub fn first(&self) -> &R1 { &self.first }
+}
 pub fn sign1(mode:Mode,reg:&Registry,ctx:&Context,i:usize,rng:&mut StdRng)->State {
+    assert!(i < reg.lagrange.len(), "signer must belong to the fixed signing set");
     let openings=std::array::from_fn(|_|(random_scalar(rng),random_scalar(rng)));
     let b=base_pair();let commitments=std::array::from_fn(|j|represent(&b,&ctx.u[j],openings[j].0,openings[j].1));
     let rho=random_scalar(rng);
     let mut m=R1{i,z:reg.shares[i]*ctx.d,commitments,a:rho*G,e_point:rho*ctx.d,response:Scalar::ZERO};
     let e=r1_challenge(mode,reg,ctx,&m);m.response=rho+e*reg.shares[i];
-    State{context:ctx.encoded.clone(),first:m,openings,consumed:false,cached:None,view_key:None}
+    State{mode,context:ctx.encoded.clone(),first:m,openings,consumed:false,cached:None,view_key:None}
 }
 #[derive(Clone)] pub struct Derived {pub v:[u8;32],pub b:usize,pub c:Scalar}
 pub fn derive(mode:Mode,reg:&Registry,ctx:&Context,view:&[R1])->Option<Derived>{
@@ -114,14 +117,22 @@ fn make_auth(ctx:&Context,m:&R2,cr:&Pair,u:&Pair,opening:(Scalar,Scalar),rng:&mu
     Auth{e,alpha:a+e*opening.0,beta:d+e*opening.1}
 }
 pub fn verify_auth(ctx:&Context,m:&R2,cr:&Pair,u:&Pair)->bool{
+    if m.b > 1 { return false; }
     let Some(tag)=&m.tag else{return false;};
     let w=pair_sub(&represent(&base_pair(),u,tag.alpha,tag.beta),&pair_mul(tag.e,cr));
     tag.e==auth_challenge(ctx,m,cr,&w)
 }
 pub fn sign2(mode:Mode,reg:&Registry,ctx:&Context,view:&[R1],state:&mut State,rng:&mut StdRng)->Option<R2>{
-    if state.context != ctx.encoded { return None; }
+    if state.mode != mode || state.context != ctx.encoded { return None; }
     let key=encode(&view.iter().map(semantic).collect::<Vec<_>>().iter().map(Vec::as_slice).collect::<Vec<_>>());
-    if state.consumed{return if state.view_key.as_ref()==Some(&key){state.cached.clone()}else{None};}
+    if state.consumed {
+        let cached = state.cached.as_ref()?;
+        // The cache key excludes proof randomness, so a retry still has to
+        // present valid R1 proofs for these same semantic payloads.
+        return (state.view_key.as_ref() == Some(&key)
+            && view.iter().all(|m| verify_r1(mode, reg, ctx, m)))
+            .then(|| cached.clone());
+    }
     state.consumed=true;
     state.view_key=Some(key);
     let d=derive(mode,reg,ctx,view)?;
@@ -190,9 +201,12 @@ pub fn session_id(n:usize,trial:u64)->[u8;32]{digest(b"session", &[&(n as u32).t
 #[derive(Clone)] pub struct AltR1 { pub core:R1, pub ephemeral_public:Option<Point> }
 #[derive(Clone)] pub struct SchnorrAuth { pub announcement:Point, pub response:Scalar }
 #[derive(Clone)] pub struct AltR2 { pub core:R2, pub auth:SchnorrAuth }
-#[derive(Clone)] pub struct AltState {
-    pub first:AltR1, pub openings:[(Scalar,Scalar);2], pub ephemeral_secret:Option<Scalar>,
-    pub context:Vec<u8>, pub consumed:bool, pub cached:Option<AltR2>, pub view_key:Option<Vec<u8>>,
+pub struct AltState {
+    alternative:Alternative, first:AltR1, openings:[(Scalar,Scalar);2], ephemeral_secret:Option<Scalar>,
+    context:Vec<u8>, consumed:bool, cached:Option<AltR2>, view_key:Option<Vec<u8>>,
+}
+impl AltState {
+    pub fn first(&self) -> &AltR1 { &self.first }
 }
 fn alt_semantic(m:&AltR1)->Vec<u8>{
     let core=semantic(&m.core);
@@ -208,11 +222,12 @@ fn alt_r1_challenge(alt:Alternative,reg:&Registry,ctx:&Context,m:&AltR1)->Scalar
         &bytes_point(&pk),&bytes_point(&core.a),&bytes_point(&core.e_point)])
 }
 pub fn verify_alt_r1(alt:Alternative,reg:&Registry,ctx:&Context,m:&AltR1)->bool{
-    if m.core.i>=reg.shares.len() || (alt==Alternative::EphemeralKey)!=m.ephemeral_public.is_some(){return false;}
+    if m.core.i>=reg.lagrange.len() || (alt==Alternative::EphemeralKey)!=m.ephemeral_public.is_some(){return false;}
     let e=alt_r1_challenge(alt,reg,ctx,m);let core=&m.core;
     core.response*G==core.a+e*reg.public_shares[core.i][0] && core.response*ctx.d==core.e_point+e*core.z
 }
 pub fn sign1_alt(alt:Alternative,reg:&Registry,ctx:&Context,i:usize,rng:&mut StdRng)->AltState{
+    assert!(i < reg.lagrange.len(), "signer must belong to the fixed signing set");
     let openings=std::array::from_fn(|_|(random_scalar(rng),random_scalar(rng)));
     let b=base_pair();let commitments=std::array::from_fn(|j|represent(&b,&ctx.u[j],openings[j].0,openings[j].1));
     let ephemeral_secret=(alt==Alternative::EphemeralKey).then(||random_scalar(rng));
@@ -220,7 +235,7 @@ pub fn sign1_alt(alt:Alternative,reg:&Registry,ctx:&Context,i:usize,rng:&mut Std
     let rho=random_scalar(rng);
     let mut first=AltR1{core:R1{i,z:reg.shares[i]*ctx.d,commitments,a:rho*G,e_point:rho*ctx.d,response:Scalar::ZERO},ephemeral_public};
     let e=alt_r1_challenge(alt,reg,ctx,&first);first.core.response=rho+e*reg.shares[i];
-    AltState{first,openings,ephemeral_secret,context:ctx.encoded.clone(),consumed:false,cached:None,view_key:None}
+    AltState{alternative:alt, first,openings,ephemeral_secret,context:ctx.encoded.clone(),consumed:false,cached:None,view_key:None}
 }
 pub fn derive_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1])->Option<Derived>{
     if view.len()!=reg.lagrange.len() || !view.iter().enumerate().all(|(i,m)|m.core.i==i && verify_alt_r1(alt,reg,ctx,m)){return None;}
@@ -242,13 +257,19 @@ fn schnorr_sign(alt:Alternative,ctx:&Context,m:&R2,secret:Scalar,rng:&mut StdRng
     SchnorrAuth{announcement,response:nonce+e*secret}
 }
 pub fn verify_schnorr(alt:Alternative,ctx:&Context,m:&R2,auth:&SchnorrAuth,pk:&Point)->bool{
+    if m.b > 1 { return false; }
     let e=schnorr_challenge(alt,ctx,m,pk,&auth.announcement);
     auth.response*G==auth.announcement+e*pk
 }
 pub fn sign2_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1],state:&mut AltState,rng:&mut StdRng)->Option<AltR2>{
-    if state.context!=ctx.encoded{return None;}
+    if state.alternative!=alt || state.context!=ctx.encoded{return None;}
     let key=encode(&view.iter().map(alt_semantic).collect::<Vec<_>>().iter().map(Vec::as_slice).collect::<Vec<_>>());
-    if state.consumed{return if state.view_key.as_ref()==Some(&key){state.cached.clone()}else{None};}
+    if state.consumed {
+        let cached = state.cached.as_ref()?;
+        return (state.view_key.as_ref() == Some(&key)
+            && view.iter().all(|m| verify_alt_r1(alt, reg, ctx, m)))
+            .then(|| cached.clone());
+    }
     state.consumed=true;state.view_key=Some(key);
     let d=derive_alt(alt,reg,ctx,view)?;let i=state.first.core.i;
     if alt_semantic(&view[i])!=alt_semantic(&state.first){return None;}
@@ -282,6 +303,9 @@ pub fn make_invalid_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1]
     let auth=schnorr_sign(alt,ctx,&core,key,rng);AltR2{core,auth}
 }
 
+#[cfg(test)]
+mod regression_tests;
+
 #[cfg(test)] mod tests {
     use super::*;
     fn fixture(n:usize)->(Registry,Context,StdRng){let mut rng=seeded(20261208+n as u64);let r=Registry::new(n,&mut rng);let c=Context::new(&r,session_id(n,0));(r,c,rng)}
@@ -295,8 +319,11 @@ pub fn make_invalid_alt(alt:Alternative,reg:&Registry,ctx:&Context,view:&[AltR1]
         let first=sign2(Mode::SA,&r,&c,&view,&mut states[0],&mut rng).unwrap();
         let mut other=view.clone();other[1]=sign1(Mode::SA,&r,&c,1,&mut rng).first;
         let d=derive(Mode::SA,&r,&c,&other).unwrap();assert_eq!(d.b,first.b);
-        let mut second=first.clone();second.v=d.v;second.c=d.c;second.z+=Scalar::ONE;
+        let mut second=first.clone();second.v=d.v;second.c=d.c;
+        second.z=states[0].openings[d.b].0+d.c*r.lagrange[0]*r.shares[0];
         second.tag=Some(make_auth(&c,&second,&view[0].commitments[1-d.b],&c.u[1-d.b],states[0].openings[1-d.b],&mut rng));
+        assert!(verify_local(&r,&c,&view,&first,&derive(Mode::SA,&r,&c,&view).unwrap()));
+        assert!(verify_local(&r,&c,&other,&second,&d));
         assert_eq!(judge_r2_conflict_views(&r,&c,&view,&other,&first,&second),Some(0));
         assert_eq!(judge_r2_conflict(&r,&c,&view,&first,&second),None);
         other[0]=sign1(Mode::SA,&r,&c,0,&mut rng).first;

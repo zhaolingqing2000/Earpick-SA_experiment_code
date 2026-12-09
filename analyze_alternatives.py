@@ -43,7 +43,27 @@ for (n, mode, metric), trial_values in sorted(values.items()):
         "sd_ms": statistics.stdev(series),
         "count": len(series),
     }
-result = {"source": str(source), "sha256": hashlib.sha256(raw).hexdigest(), "rows": len(rows), "summary": summary}
+paired = {}
+t_critical_99 = 1.9842169515  # Two-sided 95% interval, 99 degrees of freedom.
+for n in sizes:
+    for mode in ("TS", "SH", "EP"):
+        sa = values[n, "SA", "e2e"]
+        control = values[n, mode, "e2e"]
+        differences = [sa[trial] - control[trial] for trial in range(100)]
+        mean = statistics.mean(differences)
+        half_width = t_critical_99 * statistics.stdev(differences) / len(differences)**0.5
+        paired[f"{n}-SA-minus-{mode}"] = {
+            "mean_ms": mean,
+            "ci95_ms": [mean - half_width, mean + half_width],
+            "count": len(differences),
+        }
+result = {
+    "source": str(source),
+    "sha256": hashlib.sha256(raw).hexdigest(),
+    "rows": len(rows),
+    "summary": summary,
+    "paired_e2e_differences": paired,
+}
 out = source.with_suffix(".summary.json")
 out.write_text(json.dumps(result, indent=2) + "\n")
 for n in sizes:
