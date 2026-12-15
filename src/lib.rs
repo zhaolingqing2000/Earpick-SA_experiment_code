@@ -1,5 +1,3 @@
-//! Reproducible research prototype of the signing and attribution equations.
-//! This is not a hardened implementation or a proof of security.
 use curve25519_dalek::{constants::RISTRETTO_BASEPOINT_POINT as G, ristretto::RistrettoPoint as Point, scalar::Scalar};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 use sha2::{Digest, Sha256, Sha512};
@@ -127,8 +125,6 @@ pub fn sign2(mode:Mode,reg:&Registry,ctx:&Context,view:&[R1],state:&mut State,rn
     let key=encode(&view.iter().map(semantic).collect::<Vec<_>>().iter().map(Vec::as_slice).collect::<Vec<_>>());
     if state.consumed {
         let cached = state.cached.as_ref()?;
-        // The cache key excludes proof randomness, so a retry still has to
-        // present valid R1 proofs for these same semantic payloads.
         return (state.view_key.as_ref() == Some(&key)
             && view.iter().all(|m| verify_r1(mode, reg, ctx, m)))
             .then(|| cached.clone());
@@ -195,8 +191,6 @@ pub fn rerandomize_invalid(reg:&Registry,ctx:&Context,view:&[R1],state:&State,m:
 pub fn seeded(seed:u64)->StdRng{StdRng::seed_from_u64(seed)}
 pub fn session_id(n:usize,trial:u64)->[u8;32]{digest(b"session", &[&(n as u32).to_le_bytes(),&trial.to_le_bytes()])}
 
-/// Authentication baselines. SH uses the registered signing share for R2;
-/// EP adds a one-time Schnorr public key bound by the R1 DLEQ proof.
 #[derive(Clone,Copy,PartialEq,Eq)] pub enum Alternative { ShareKey, EphemeralKey }
 #[derive(Clone)] pub struct AltR1 { pub core:R1, pub ephemeral_public:Option<Point> }
 #[derive(Clone)] pub struct SchnorrAuth { pub announcement:Point, pub response:Scalar }

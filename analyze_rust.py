@@ -1,4 +1,3 @@
-"""Validate and summarize the Rust prototype's raw per-trial timing CSV."""
 import csv
 import json
 import statistics

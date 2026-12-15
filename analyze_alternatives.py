@@ -1,4 +1,3 @@
-"""Validate and summarize the four-mode Rust timing CSV (100 trials per cell)."""
 import csv
 import hashlib
 import json
@@ -44,7 +43,7 @@ for (n, mode, metric), trial_values in sorted(values.items()):
         "count": len(series),
     }
 paired = {}
-t_critical_99 = 1.9842169515  # Two-sided 95% interval, 99 degrees of freedom.
+t_critical_99 = 1.9842169515
 for n in sizes:
     for mode in ("TS", "SH", "EP"):
         sa = values[n, "SA", "e2e"]

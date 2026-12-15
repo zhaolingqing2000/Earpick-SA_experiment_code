@@ -96,7 +96,6 @@ fn invalid_evidence_rejects_wrong_digest_credential_identity_and_context() {
 
     let mut wrong_credential = faulty.clone();
     wrong_credential.b = dormant;
-    // The response's claimed branch must not select the dormant credential.
     session.authenticate(&mut wrong_credential, 0, derived.b);
     assert_eq!(judge_invalid(&session.registry, &session.context, &session.view, &wrong_credential), None);
 

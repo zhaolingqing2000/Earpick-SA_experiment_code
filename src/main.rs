@@ -4,7 +4,10 @@ fn main()->std::io::Result<()> {
     let args:Vec<String>=std::env::args().collect();
     let reps:usize=args.get(1).and_then(|x|x.parse().ok()).unwrap_or(10);
     let path=args.get(2).map(String::as_str).unwrap_or("raw_rust.csv");
-    let compiler=Command::new("/workspace/.cargo/bin/rustc").arg("--version").output().ok().map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(||"unknown".into());
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let compiler=Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("--version").output().ok().map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(||"unknown".into());
     let cpu=read_to_string("/proc/cpuinfo").ok().and_then(|s|s.lines().find(|l|l.starts_with("model name")).map(str::to_owned)).unwrap_or_else(||"unknown".into());
     write(format!("{path}.environment.txt"),format!("compiler={compiler}\nos={}\narch={}\n{cpu}\nrepetitions={reps}\nwarmups=5\nseed_base=20261208\nmode_order=alternating_by_trial\nnetwork=excluded\nkey_generation=excluded\n",std::env::consts::OS,std::env::consts::ARCH))?;
     let mut file=BufWriter::new(File::create(path)?);

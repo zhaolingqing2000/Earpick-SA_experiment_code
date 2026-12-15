@@ -1,4 +1,3 @@
-//! Four-mode serial comparison. Setup and CSV writes are outside timed regions.
 use earpick_sa_experiment::*;
 use std::{fs::{File,read_to_string,write},io::{BufWriter,Write},process::Command,time::Instant};
 
@@ -10,6 +9,9 @@ fn main()->std::io::Result<()> {
     let args:Vec<String>=std::env::args().collect();
     let reps:usize=args.get(1).and_then(|x|x.parse().ok()).unwrap_or(10);
     let path=args.get(2).map(String::as_str).unwrap_or("data/raw_auth_comparison.csv");
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let compiler=Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("--version").output().ok()
         .map(|o|String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(||"unknown".into());
     let cpu=read_to_string("/proc/cpuinfo").ok().and_then(|s|s.lines().find(|l|l.starts_with("model name")).map(str::to_owned)).unwrap_or_else(||"unknown".into());
